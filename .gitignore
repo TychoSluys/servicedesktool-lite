@@ -2,7 +2,14 @@ node_modules/
 build/
 dist/
 coverage/
-.DS_Store
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 *.log
+.DS_Store
 .env*
 !.env.example

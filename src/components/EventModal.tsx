@@ -9,9 +9,9 @@ interface EventModalProps {
   event: AgendaEvent | null; // null = create mode
   initialDate: string | null;
   onClose: () => void;
-  onCreate: (input: AgendaEventInput) => void;
-  onUpdate: (id: string, input: AgendaEventInput) => void;
-  onDelete: (id: string) => void;
+  onCreate: (input: AgendaEventInput) => Promise<unknown>;
+  onUpdate: (id: string, input: AgendaEventInput) => Promise<unknown>;
+  onDelete: (id: string) => Promise<unknown>;
 }
 
 export function EventModal({
@@ -35,6 +35,7 @@ export function EventModal({
   const [color, setColor] = useState<EventColor>('purple');
   const [error, setError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -59,12 +60,13 @@ export function EventModal({
     }
     setError('');
     setConfirmDelete(false);
-  }, [isOpen, event, initialDate]);
+    setIsSubmitting(false);
+  }, [isOpen, event?.id, initialDate]);
 
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isSubmitting) {
         if (confirmDelete) {
           setConfirmDelete(false);
         } else {
@@ -74,12 +76,14 @@ export function EventModal({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, confirmDelete, onClose]);
+  }, [isOpen, confirmDelete, isSubmitting, onClose]);
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
+
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
       setError('Vul een titel voor het agendapunt in.');
@@ -114,18 +118,51 @@ export function EventModal({
       color,
     };
 
-    if (isEditing && event) {
-      onUpdate(event.id, payload);
-    } else {
-      onCreate(payload);
+    setIsSubmitting(true);
+    setError('');
+    try {
+      if (isEditing && event) {
+        await onUpdate(event.id, payload);
+      } else {
+        await onCreate(payload);
+      }
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Opslaan mislukt. Controleer de verbinding met de server.'
+      );
+    } finally {
+      setIsSubmitting(false);
     }
-    onClose();
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!event || isSubmitting) return;
+    setIsSubmitting(true);
+    setError('');
+    try {
+      await onDelete(event.id);
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Verwijderen mislukt. Controleer de verbinding met de server.'
+      );
+      setConfirmDelete(false);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
-      onClick={onClose}
+      onClick={() => {
+        if (!isSubmitting) onClose();
+      }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="event-modal-title"
@@ -144,9 +181,10 @@ export function EventModal({
           </h2>
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onClose}
             aria-label="Sluiten"
-            className="rounded-lg p-1.5 text-[#9CA3AF] transition-colors hover:bg-[#252A3C] hover:text-[#F1F5F9] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8B5CF6]"
+            className="rounded-lg p-1.5 text-[#9CA3AF] transition-colors hover:bg-[#252A3C] hover:text-[#F1F5F9] cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8B5CF6]"
           >
             <X className="h-5 w-5" />
           </button>
@@ -320,7 +358,11 @@ export function EventModal({
             </div>
           </div>
 
-          {error && <p className="text-xs text-rose-400">{error}</p>}
+          {error && (
+            <p className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              {error}
+            </p>
+          )}
 
           {/* Delete confirmation panel */}
           {isEditing && confirmDelete && event && (
@@ -331,20 +373,19 @@ export function EventModal({
               <div className="mt-3 flex items-center justify-end gap-2">
                 <button
                   type="button"
+                  disabled={isSubmitting}
                   onClick={() => setConfirmDelete(false)}
-                  className="rounded-lg border border-[#383D50] bg-[#1B1E2B] px-3 py-1.5 text-xs font-medium text-[#E2E8F0] hover:bg-[#252A3C] cursor-pointer"
+                  className="rounded-lg border border-[#383D50] bg-[#1B1E2B] px-3 py-1.5 text-xs font-medium text-[#E2E8F0] hover:bg-[#252A3C] cursor-pointer disabled:opacity-50"
                 >
                   Annuleren
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    onDelete(event.id);
-                    onClose();
-                  }}
-                  className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 cursor-pointer"
+                  disabled={isSubmitting}
+                  onClick={handleConfirmDelete}
+                  className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 cursor-pointer disabled:opacity-50"
                 >
-                  Definitief verwijderen
+                  {isSubmitting ? 'Verwijderen...' : 'Definitief verwijderen'}
                 </button>
               </div>
             </div>
@@ -356,8 +397,9 @@ export function EventModal({
               {isEditing && !confirmDelete && (
                 <button
                   type="button"
+                  disabled={isSubmitting}
                   onClick={() => setConfirmDelete(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm font-medium text-rose-300 transition-colors hover:bg-rose-500/20 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm font-medium text-rose-300 transition-colors hover:bg-rose-500/20 cursor-pointer disabled:opacity-50"
                 >
                   <Trash2 className="h-4 w-4" aria-hidden="true" />
                   <span>Verwijderen</span>
@@ -368,16 +410,18 @@ export function EventModal({
             <div className="flex items-center gap-2.5 ml-auto">
               <button
                 type="button"
+                disabled={isSubmitting}
                 onClick={onClose}
-                className="rounded-lg border border-[#383D50] bg-transparent px-4 py-2 text-sm font-medium text-[#E2E8F0] transition-colors hover:bg-[#252A3C] cursor-pointer"
+                className="rounded-lg border border-[#383D50] bg-transparent px-4 py-2 text-sm font-medium text-[#E2E8F0] transition-colors hover:bg-[#252A3C] cursor-pointer disabled:opacity-50"
               >
                 Annuleren
               </button>
               <button
                 type="submit"
-                className="rounded-lg bg-[#8B5CF6] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#7C3AED] cursor-pointer"
+                disabled={isSubmitting}
+                className="rounded-lg bg-[#8B5CF6] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#7C3AED] cursor-pointer disabled:opacity-50"
               >
-                Opslaan
+                {isSubmitting ? 'Opslaan...' : 'Opslaan'}
               </button>
             </div>
           </div>

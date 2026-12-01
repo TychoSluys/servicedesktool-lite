@@ -1,0 +1,36 @@
+[Unit]
+Description=Servicedesk Hub Lite (Kanban-takenbord en gezamenlijke agenda)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=servicedesk
+Group=servicedesk
+WorkingDirectory=/opt/servicedeskhub
+EnvironmentFile=/etc/servicedeskhub/env
+ExecStart=/usr/bin/node /opt/servicedeskhub/server.ts
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+# Logging naar systemd journal (journalctl -u servicedeskhub)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=servicedeskhub
+
+# Beveiligingsbeperkingen: alleen toegang tot benodigde mappen
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/servicedeskhub /etc/servicedeskhub
+ReadWritePaths=/var/lib/servicedeskhub
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

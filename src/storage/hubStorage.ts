@@ -1,156 +1,131 @@
-import type { AgendaEvent, EventColor, HubStoreData, Task, TaskStatus } from '../types/hub';
+import type {
+  AgendaEvent,
+  AgendaEventInput,
+  HubStoreData,
+  Task,
+  TaskInput,
+  TaskStatus,
+} from '../types/hub';
 
-const STORAGE_KEY = 'servicedesk_hub_lite_data_v1';
-
-const VALID_STATUSES: ReadonlySet<TaskStatus> = new Set(['open', 'in_progress', 'done']);
-const VALID_COLORS: ReadonlySet<EventColor> = new Set(['blue', 'indigo', 'purple', 'violet', 'sky']);
-
-export interface HubStorageAdapter {
-  load(): HubStoreData;
-  save(data: HubStoreData): void;
-  subscribe(listener: (data: HubStoreData) => void): () => void;
-}
-
-export function generateUniqueId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
+export class ApiConnectionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ApiConnectionError';
   }
-  return `id_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function deduplicateById<T extends { id: string }>(items: T[]): T[] {
-  const seen = new Set<string>();
-  const result: T[] = [];
-  for (const item of items) {
-    if (item && typeof item.id === 'string' && item.id.trim() !== '' && !seen.has(item.id)) {
-      seen.add(item.id);
-      result.push(item);
-    }
+async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options?.headers ?? {}),
+      },
+      ...options,
+    });
+  } catch {
+    throw new ApiConnectionError(
+      'De server is momenteel niet bereikbaar. Controleer de verbinding met de servicedeskserver.'
+    );
   }
-  return result;
-}
 
-function sanitizeTask(raw: unknown, fallbackOrder: number): Task | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.id !== 'string' || !obj.id.trim()) return null;
-  if (typeof obj.title !== 'string' || !obj.title.trim()) return null;
-
-  const status: TaskStatus =
-    typeof obj.status === 'string' && VALID_STATUSES.has(obj.status as TaskStatus)
-      ? (obj.status as TaskStatus)
-      : 'open';
-
-  const deadline =
-    typeof obj.deadline === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.deadline)
-      ? obj.deadline
-      : null;
-
-  return {
-    id: obj.id,
-    title: obj.title.trim(),
-    description: typeof obj.description === 'string' ? obj.description : '',
-    requester: typeof obj.requester === 'string' ? obj.requester : '',
-    assignee: typeof obj.assignee === 'string' ? obj.assignee : '',
-    deadline,
-    status,
-    order: typeof obj.order === 'number' && Number.isFinite(obj.order) ? obj.order : fallbackOrder,
-    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : new Date().toISOString(),
-    completedAt:
-      status === 'done' && typeof obj.completedAt === 'string' ? obj.completedAt : null,
-  };
-}
-
-function sanitizeEvent(raw: unknown): AgendaEvent | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.id !== 'string' || !obj.id.trim()) return null;
-  if (typeof obj.title !== 'string' || !obj.title.trim()) return null;
-  if (typeof obj.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(obj.date)) return null;
-
-  const startTime =
-    typeof obj.startTime === 'string' && /^\d{2}:\d{2}$/.test(obj.startTime)
-      ? obj.startTime
-      : '';
-  const endTime =
-    typeof obj.endTime === 'string' && /^\d{2}:\d{2}$/.test(obj.endTime) ? obj.endTime : '';
-  const hasTime = startTime !== '' || endTime !== '';
-  const allDay = typeof obj.allDay === 'boolean' ? obj.allDay : !hasTime;
-
-  const color: EventColor =
-    typeof obj.color === 'string' && VALID_COLORS.has(obj.color as EventColor)
-      ? (obj.color as EventColor)
-      : 'purple';
-
-  return {
-    id: obj.id,
-    title: obj.title.trim(),
-    description: typeof obj.description === 'string' ? obj.description : '',
-    date: obj.date,
-    allDay: hasTime ? allDay : true,
-    startTime: allDay ? '' : startTime,
-    endTime: allDay ? '' : endTime,
-    participants: typeof obj.participants === 'string' ? obj.participants : '',
-    color,
-    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : new Date().toISOString(),
-  };
-}
-
-function normalizeStoreData(raw: unknown): HubStoreData {
-  if (!raw || typeof raw !== 'object') {
-    return { tasks: [], events: [] };
+  let payload: unknown = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
   }
-  const obj = raw as Record<string, unknown>;
-  const rawTasks = Array.isArray(obj.tasks) ? obj.tasks : [];
-  const rawEvents = Array.isArray(obj.events) ? obj.events : [];
 
-  const sanitizedTasks = rawTasks
-    .map((item, idx) => sanitizeTask(item, idx))
-    .filter((item): item is Task => item !== null);
+  if (!response.ok) {
+    const serverMessage =
+      payload &&
+      typeof payload === 'object' &&
+      'error' in payload &&
+      typeof (payload as { error: unknown }).error === 'string'
+        ? (payload as { error: string }).error
+        : `Serverfout (${response.status}): de actie kon niet worden opgeslagen.`;
+    throw new Error(serverMessage);
+  }
 
-  const sanitizedEvents = rawEvents
-    .map((item) => sanitizeEvent(item))
-    .filter((item): item is AgendaEvent => item !== null);
-
-  return {
-    tasks: deduplicateById(sanitizedTasks),
-    events: deduplicateById(sanitizedEvents),
-  };
+  return payload as T;
 }
 
-export const localStorageHubStorage: HubStorageAdapter = {
-  load(): HubStoreData {
-    try {
-      const serialized = window.localStorage.getItem(STORAGE_KEY);
-      if (!serialized) {
-        return { tasks: [], events: [] };
-      }
-      const parsed: unknown = JSON.parse(serialized);
-      return normalizeStoreData(parsed);
-    } catch {
-      return { tasks: [], events: [] };
-    }
-  },
-
-  save(data: HubStoreData): void {
-    try {
-      const cleanData: HubStoreData = {
-        tasks: deduplicateById(data.tasks),
-        events: deduplicateById(data.events),
-      };
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(cleanData));
-    } catch {
-      // Storage quota exceeded or unavailable
-    }
-  },
-
-  subscribe(listener: (data: HubStoreData) => void): () => void {
-    const handleStorage = (event: StorageEvent) => {
-      if (event.key === STORAGE_KEY) {
-        listener(this.load());
-      }
+export const apiHubStorage = {
+  async fetchAll(): Promise<HubStoreData> {
+    const [tasksRes, eventsRes] = await Promise.all([
+      requestJson<{ tasks: Task[] }>('/api/tasks'),
+      requestJson<{ events: AgendaEvent[] }>('/api/events'),
+    ]);
+    return {
+      tasks: Array.isArray(tasksRes.tasks) ? tasksRes.tasks : [],
+      events: Array.isArray(eventsRes.events) ? eventsRes.events : [],
     };
-    window.addEventListener('storage', handleStorage);
-    return () => window.removeEventListener('storage', handleStorage);
+  },
+
+  async createTask(input: TaskInput): Promise<Task> {
+    const res = await requestJson<{ task: Task }>('/api/tasks', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.task;
+  },
+
+  async updateTask(id: string, input: TaskInput & { status: TaskStatus }): Promise<Task> {
+    const res = await requestJson<{ task: Task }>(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+    return res.task;
+  },
+
+  async moveTask(
+    id: string,
+    targetStatus: TaskStatus,
+    targetIndex?: number
+  ): Promise<Task[]> {
+    const res = await requestJson<{ tasks: Task[] }>(
+      `/api/tasks/${encodeURIComponent(id)}/move`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: targetStatus,
+          ...(typeof targetIndex === 'number' ? { order: targetIndex } : {}),
+        }),
+      }
+    );
+    return res.tasks;
+  },
+
+  async deleteTask(id: string): Promise<void> {
+    await requestJson<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async createEvent(input: AgendaEventInput): Promise<AgendaEvent> {
+    const res = await requestJson<{ event: AgendaEvent }>('/api/events', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.event;
+  },
+
+  async updateEvent(id: string, input: AgendaEventInput): Promise<AgendaEvent> {
+    const res = await requestJson<{ event: AgendaEvent }>(
+      `/api/events/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      }
+    );
+    return res.event;
+  },
+
+  async deleteEvent(id: string): Promise<void> {
+    await requestJson<{ ok: boolean }>(`/api/events/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
   },
 };

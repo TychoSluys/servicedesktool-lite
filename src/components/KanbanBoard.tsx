@@ -22,6 +22,7 @@ interface KanbanBoardProps {
   tasks: Task[];
   onMoveTask: (taskId: string, targetStatus: TaskStatus, targetIndex?: number) => void;
   onSelectTask: (task: Task) => void;
+  onDragActiveChange?: (isDragging: boolean) => void;
 }
 
 const COLUMN_DEFINITIONS: {
@@ -50,7 +51,12 @@ function isColumnStatus(id: unknown): id is TaskStatus {
   return id === 'open' || id === 'in_progress' || id === 'done';
 }
 
-export function KanbanBoard({ tasks, onMoveTask, onSelectTask }: KanbanBoardProps) {
+export function KanbanBoard({
+  tasks,
+  onMoveTask,
+  onSelectTask,
+  onDragActiveChange,
+}: KanbanBoardProps) {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [overColumn, setOverColumn] = useState<TaskStatus | null>(null);
 
@@ -96,6 +102,7 @@ export function KanbanBoard({ tasks, onMoveTask, onSelectTask }: KanbanBoardProp
 
   const handleDragStart = (event: DragStartEvent) => {
     setActiveTaskId(String(event.active.id));
+    onDragActiveChange?.(true);
   };
 
   const handleDragOver = (event: DragOverEvent) => {
@@ -107,6 +114,7 @@ export function KanbanBoard({ tasks, onMoveTask, onSelectTask }: KanbanBoardProp
     const { active, over } = event;
     setActiveTaskId(null);
     setOverColumn(null);
+    onDragActiveChange?.(false);
 
     if (!over) return;
 
@@ -137,6 +145,7 @@ export function KanbanBoard({ tasks, onMoveTask, onSelectTask }: KanbanBoardProp
   const handleDragCancel = () => {
     setActiveTaskId(null);
     setOverColumn(null);
+    onDragActiveChange?.(false);
   };
 
   const renderColumnIcon = (status: TaskStatus) => {

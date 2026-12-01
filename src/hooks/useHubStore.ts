@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { generateUniqueId, localStorageHubStorage } from '../storage/hubStorage';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { apiHubStorage } from '../storage/hubStorage';
 import type {
   AgendaEvent,
   AgendaEventInput,
@@ -9,247 +9,280 @@ import type {
   TaskStatus,
 } from '../types/hub';
 
-function reindexColumnOrders(tasks: Task[]): Task[] {
-  const buckets: Record<TaskStatus, Task[]> = {
-    open: [],
-    in_progress: [],
-    done: [],
+const POLL_INTERVAL_MS = 5000;
+
+function applyOptimisticMove(
+  tasks: Task[],
+  taskId: string,
+  targetStatus: TaskStatus,
+  targetIndex?: number
+): Task[] {
+  const taskToMove = tasks.find((t) => t.id === taskId);
+  if (!taskToMove) return tasks;
+
+  const now = new Date().toISOString();
+  const completedAt =
+    targetStatus === 'done'
+      ? taskToMove.status === 'done'
+        ? taskToMove.completedAt
+        : now
+      : null;
+
+  const updatedMoving: Task = {
+    ...taskToMove,
+    status: targetStatus,
+    completedAt,
   };
-  for (const task of tasks) {
-    buckets[task.status].push(task);
-  }
-  const result: Task[] = [];
-  (['open', 'in_progress', 'done'] as const).forEach((status) => {
-    const sorted = buckets[status].sort((a, b) => a.order - b.order);
-    sorted.forEach((task, idx) => {
-      result.push({ ...task, order: idx });
-    });
-  });
-  return result;
+
+  const otherTasks = tasks.filter((t) => t.id !== taskId);
+  const targetColumnTasks = otherTasks
+    .filter((t) => t.status === targetStatus)
+    .sort((a, b) => a.order - b.order);
+
+  const clampedIndex =
+    typeof targetIndex === 'number'
+      ? Math.max(0, Math.min(targetIndex, targetColumnTasks.length))
+      : targetColumnTasks.length;
+
+  targetColumnTasks.splice(clampedIndex, 0, updatedMoving);
+
+  const reindexedTarget = targetColumnTasks.map((t, idx) => ({ ...t, order: idx }));
+  const untouched = otherTasks.filter((t) => t.status !== targetStatus);
+
+  return [...untouched, ...reindexedTarget];
 }
 
-export function useHubStore() {
-  const [data, setData] = useState<HubStoreData>(() => localStorageHubStorage.load());
+export function useHubStore(isSyncPaused: boolean) {
+  const [data, setData] = useState<HubStoreData>({ tasks: [], events: [] });
+  const [isLoading, setIsLoading] = useState(true);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
+  const isSyncPausedRef = useRef(isSyncPaused);
+  isSyncPausedRef.current = isSyncPaused;
+
+  const isFetchingRef = useRef(false);
+  const mutationVersionRef = useRef(0);
+  const wasPausedRef = useRef(isSyncPaused);
+  const tasksRef = useRef<Task[]>(data.tasks);
+  tasksRef.current = data.tasks;
+
+  const refresh = useCallback(async (showLoading = false) => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+    if (showLoading) {
+      setIsLoading(true);
+    }
+
+    const requestMutationVersion = mutationVersionRef.current;
+
+    try {
+      const nextData = await apiHubStorage.fetchAll();
+      // Ignore stale poll results if a local mutation ran while fetching
+      if (requestMutationVersion === mutationVersionRef.current) {
+        setData(nextData);
+        setSyncError(null);
+      }
+    } catch (err) {
+      setSyncError(
+        err instanceof Error
+          ? err.message
+          : 'De server is niet bereikbaar. Wijzigingen kunnen tijdelijk niet worden opgehaald.'
+      );
+    } finally {
+      isFetchingRef.current = false;
+      setIsLoading(false);
+    }
+  }, []);
+
+  // Initial load
   useEffect(() => {
-    return localStorageHubStorage.subscribe((nextData) => {
-      setData(nextData);
-    });
+    void refresh(true);
+  }, [refresh]);
+
+  // 5-second background polling, paused during open forms or active drag-and-drop
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !isSyncPausedRef.current) {
+        void refresh(false);
+      }
+    }, POLL_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !isSyncPausedRef.current) {
+        void refresh(false);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [refresh]);
+
+  // Trigger immediate sync right after an open form closes or a drag finishes
+  useEffect(() => {
+    if (wasPausedRef.current && !isSyncPaused) {
+      void refresh(false);
+    }
+    wasPausedRef.current = isSyncPaused;
+  }, [isSyncPaused, refresh]);
+
+  const createTask = useCallback(async (input: TaskInput): Promise<Task> => {
+    mutationVersionRef.current += 1;
+    try {
+      const created = await apiHubStorage.createTask(input);
+      setData((prev) => ({
+        ...prev,
+        tasks: [...prev.tasks.filter((t) => t.id !== created.id), created],
+      }));
+      setSyncError(null);
+      return created;
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'De taak kon niet worden aangemaakt.';
+      setSyncError(message);
+      throw err;
+    }
   }, []);
-
-  const updateStore = useCallback((updater: (prev: HubStoreData) => HubStoreData) => {
-    setData((prev) => {
-      const next = updater(prev);
-      localStorageHubStorage.save(next);
-      return next;
-    });
-  }, []);
-
-  const createTask = useCallback(
-    (input: TaskInput): Task => {
-      const status: TaskStatus = input.status ?? 'open';
-      const now = new Date().toISOString();
-      const newTask: Task = {
-        id: generateUniqueId(),
-        title: input.title.trim(),
-        description: input.description.trim(),
-        requester: input.requester.trim(),
-        assignee: input.assignee.trim(),
-        deadline: input.deadline || null,
-        status,
-        order: Date.now(),
-        createdAt: now,
-        completedAt: status === 'done' ? now : null,
-      };
-
-      updateStore((prev) => {
-        const filtered = prev.tasks.filter((t) => t.id !== newTask.id);
-        const maxOrder = filtered
-          .filter((t) => t.status === status)
-          .reduce((max, t) => Math.max(max, t.order), -1);
-        const inserted: Task = { ...newTask, order: maxOrder + 1 };
-        return {
-          ...prev,
-          tasks: reindexColumnOrders([...filtered, inserted]),
-        };
-      });
-
-      return newTask;
-    },
-    [updateStore]
-  );
 
   const updateTask = useCallback(
-    (id: string, input: TaskInput & { status: TaskStatus }) => {
-      const now = new Date().toISOString();
-      updateStore((prev) => {
-        const existing = prev.tasks.find((t) => t.id === id);
-        if (!existing) return prev;
-
-        const nextStatus = input.status;
-        let completedAt = existing.completedAt;
-        if (nextStatus === 'done' && existing.status !== 'done') {
-          completedAt = now;
-        } else if (nextStatus !== 'done') {
-          completedAt = null;
-        }
-
-        const statusChanged = existing.status !== nextStatus;
-        const maxOrderInTarget = statusChanged
-          ? prev.tasks
-              .filter((t) => t.status === nextStatus && t.id !== id)
-              .reduce((max, t) => Math.max(max, t.order), -1) + 1
-          : existing.order;
-
-        const updatedTasks = prev.tasks.map((t) =>
-          t.id === id
-            ? {
-                ...t,
-                title: input.title.trim(),
-                description: input.description.trim(),
-                requester: input.requester.trim(),
-                assignee: input.assignee.trim(),
-                deadline: input.deadline || null,
-                status: nextStatus,
-                order: maxOrderInTarget,
-                completedAt,
-              }
-            : t
-        );
-
-        return {
+    async (id: string, input: TaskInput & { status: TaskStatus }): Promise<Task> => {
+      mutationVersionRef.current += 1;
+      try {
+        const updated = await apiHubStorage.updateTask(id, input);
+        setData((prev) => ({
           ...prev,
-          tasks: reindexColumnOrders(updatedTasks),
-        };
-      });
+          tasks: prev.tasks.map((t) => (t.id === id ? updated : t)),
+        }));
+        setSyncError(null);
+        return updated;
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'De taak kon niet worden bijgewerkt.';
+        setSyncError(message);
+        throw err;
+      }
     },
-    [updateStore]
+    []
   );
 
   const moveTask = useCallback(
-    (taskId: string, targetStatus: TaskStatus, targetIndex?: number) => {
-      const now = new Date().toISOString();
-      updateStore((prev) => {
-        const taskToMove = prev.tasks.find((t) => t.id === taskId);
-        if (!taskToMove) return prev;
+    async (taskId: string, targetStatus: TaskStatus, targetIndex?: number): Promise<void> => {
+      mutationVersionRef.current += 1;
+      const previousTasks = tasksRef.current;
 
-        let completedAt = taskToMove.completedAt;
-        if (targetStatus === 'done' && taskToMove.status !== 'done') {
-          completedAt = now;
-        } else if (targetStatus !== 'done') {
-          completedAt = null;
-        }
+      setData((prev) => ({
+        ...prev,
+        tasks: applyOptimisticMove(prev.tasks, taskId, targetStatus, targetIndex),
+      }));
 
-        const updatedMovingTask: Task = {
-          ...taskToMove,
-          status: targetStatus,
-          completedAt,
-        };
-
-        const otherTasks = prev.tasks.filter((t) => t.id !== taskId);
-        const targetColumnTasks = otherTasks
-          .filter((t) => t.status === targetStatus)
-          .sort((a, b) => a.order - b.order);
-
-        const clampedIndex =
-          typeof targetIndex === 'number'
-            ? Math.max(0, Math.min(targetIndex, targetColumnTasks.length))
-            : targetColumnTasks.length;
-
-        targetColumnTasks.splice(clampedIndex, 0, updatedMovingTask);
-
-        const reindexedTarget = targetColumnTasks.map((t, idx) => ({
-          ...t,
-          order: idx,
-        }));
-
-        const untouchedTasks = otherTasks.filter((t) => t.status !== targetStatus);
-
-        return {
+      try {
+        const authoritativeTasks = await apiHubStorage.moveTask(
+          taskId,
+          targetStatus,
+          targetIndex
+        );
+        setData((prev) => ({
           ...prev,
-          tasks: reindexColumnOrders([...untouchedTasks, ...reindexedTarget]),
-        };
-      });
+          tasks: authoritativeTasks,
+        }));
+        setSyncError(null);
+      } catch (err) {
+        setData((prev) => ({
+          ...prev,
+          tasks: previousTasks,
+        }));
+        setSyncError(
+          err instanceof Error
+            ? err.message
+            : 'De taak kon niet worden verplaatst omdat de server onbereikbaar is.'
+        );
+      }
     },
-    [updateStore]
+    []
   );
 
-  const deleteTask = useCallback(
-    (id: string) => {
-      updateStore((prev) => ({
+  const deleteTask = useCallback(async (id: string): Promise<void> => {
+    mutationVersionRef.current += 1;
+    try {
+      await apiHubStorage.deleteTask(id);
+      setData((prev) => ({
         ...prev,
-        tasks: reindexColumnOrders(prev.tasks.filter((t) => t.id !== id)),
+        tasks: prev.tasks.filter((t) => t.id !== id),
       }));
-    },
-    [updateStore]
-  );
+      setSyncError(null);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'De taak kon niet worden verwijderd.';
+      setSyncError(message);
+      throw err;
+    }
+  }, []);
 
-  const createEvent = useCallback(
-    (input: AgendaEventInput): AgendaEvent => {
-      const hasTime = Boolean(input.startTime || input.endTime);
-      const isAllDay = input.allDay || !hasTime;
-      const newEvent: AgendaEvent = {
-        id: generateUniqueId(),
-        title: input.title.trim(),
-        description: input.description.trim(),
-        date: input.date,
-        allDay: isAllDay,
-        startTime: isAllDay ? '' : input.startTime,
-        endTime: isAllDay ? '' : input.endTime,
-        participants: input.participants.trim(),
-        color: input.color,
-        createdAt: new Date().toISOString(),
-      };
-
-      updateStore((prev) => ({
+  const createEvent = useCallback(async (input: AgendaEventInput): Promise<AgendaEvent> => {
+    mutationVersionRef.current += 1;
+    try {
+      const created = await apiHubStorage.createEvent(input);
+      setData((prev) => ({
         ...prev,
-        events: [...prev.events.filter((e) => e.id !== newEvent.id), newEvent],
+        events: [...prev.events.filter((e) => e.id !== created.id), created],
       }));
-
-      return newEvent;
-    },
-    [updateStore]
-  );
+      setSyncError(null);
+      return created;
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Het agendapunt kon niet worden opgeslagen.';
+      setSyncError(message);
+      throw err;
+    }
+  }, []);
 
   const updateEvent = useCallback(
-    (id: string, input: AgendaEventInput) => {
-      const hasTime = Boolean(input.startTime || input.endTime);
-      const isAllDay = input.allDay || !hasTime;
-      updateStore((prev) => ({
-        ...prev,
-        events: prev.events.map((ev) =>
-          ev.id === id
-            ? {
-                ...ev,
-                title: input.title.trim(),
-                description: input.description.trim(),
-                date: input.date,
-                allDay: isAllDay,
-                startTime: isAllDay ? '' : input.startTime,
-                endTime: isAllDay ? '' : input.endTime,
-                participants: input.participants.trim(),
-                color: input.color,
-              }
-            : ev
-        ),
-      }));
+    async (id: string, input: AgendaEventInput): Promise<AgendaEvent> => {
+      mutationVersionRef.current += 1;
+      try {
+        const updated = await apiHubStorage.updateEvent(id, input);
+        setData((prev) => ({
+          ...prev,
+          events: prev.events.map((ev) => (ev.id === id ? updated : ev)),
+        }));
+        setSyncError(null);
+        return updated;
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Het agendapunt kon niet worden bijgewerkt.';
+        setSyncError(message);
+        throw err;
+      }
     },
-    [updateStore]
+    []
   );
 
-  const deleteEvent = useCallback(
-    (id: string) => {
-      updateStore((prev) => ({
+  const deleteEvent = useCallback(async (id: string): Promise<void> => {
+    mutationVersionRef.current += 1;
+    try {
+      await apiHubStorage.deleteEvent(id);
+      setData((prev) => ({
         ...prev,
         events: prev.events.filter((ev) => ev.id !== id),
       }));
-    },
-    [updateStore]
-  );
+      setSyncError(null);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Het agendapunt kon niet worden verwijderd.';
+      setSyncError(message);
+      throw err;
+    }
+  }, []);
 
   return {
     tasks: data.tasks,
     events: data.events,
+    isLoading,
+    syncError,
+    refresh: () => refresh(false),
+    clearSyncError: () => setSyncError(null),
     createTask,
     updateTask,
     moveTask,
