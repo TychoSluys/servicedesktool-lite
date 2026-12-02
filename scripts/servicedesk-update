@@ -1,32 +1,83 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Veilig startcommando voor /usr/local/sbin/servicedesk-update
-# Verifieert eigendom en schrijfrechten voordat scripts/update.sh wordt gestart.
+# Vertrouwd startcommando: /usr/local/sbin/servicedesk-update
+# Voert UITSLUITEND het buiten de Git-repository geïnstalleerde updatescript uit.
 
-APP_DIR="${APP_DIR:-/opt/servicedeskhub}"
-UPDATE_SCRIPT="${APP_DIR}/scripts/update.sh"
+readonly TRUSTED_UPDATE_SCRIPT="/usr/local/lib/servicedeskhub/update.sh"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "[FOUT] Voer dit commando uit als root (bijv. sudo servicedesk-update)." >&2
   exit 1
 fi
 
-if [[ ! -f "$UPDATE_SCRIPT" ]]; then
-  echo "[FOUT] Updatescript niet gevonden op ${UPDATE_SCRIPT}." >&2
-  exit 1
-fi
+verify_trusted_root_path() {
+  local target="$1"
+  local expected_type="$2"
 
-# Controleer dat het updatescript eigendom is van root en niet schrijfbaar voor anderen
-OWNER_UID="$(stat -c '%u' "$UPDATE_SCRIPT")"
-PERMS="$(stat -c '%a' "$UPDATE_SCRIPT")"
-if [[ "$OWNER_UID" != "0" ]]; then
-  echo "[FOUT] Beveiligingscontrole mislukt: ${UPDATE_SCRIPT} is geen eigendom van root." >&2
-  exit 1
-fi
-if [[ "${PERMS: -1}" =~ [2367] || "${PERMS: -2:1}" =~ [2367] ]]; then
-  echo "[FOUT] Beveiligingscontrole mislukt: ${UPDATE_SCRIPT} heeft onveilige schrijfrechten (${PERMS})." >&2
-  exit 1
-fi
+  if [[ "$target" != /* ]]; then
+    echo "[FOUT] Beveiligingscontrole mislukt: pad '${target}' is geen absoluut pad." >&2
+    return 1
+  fi
 
-exec "$UPDATE_SCRIPT" "$@"
+  local IFS='/'
+  read -r -a parts <<< "${target#/}"
+  local current=""
+  local last_idx=$((${#parts[@]} - 1))
+  local idx
+
+  for idx in "${!parts[@]}"; do
+    local part="${parts[$idx]}"
+    [[ -z "$part" ]] && continue
+    current="${current}/${part}"
+
+    if [[ ! -e "$current" ]]; then
+      echo "[FOUT] Beveiligingscontrole mislukt: '${current}' bestaat niet." >&2
+      return 1
+    fi
+    if [[ -L "$current" ]]; then
+      echo "[FOUT] Beveiligingscontrole mislukt: '${current}' is een symbolische link." >&2
+      return 1
+    fi
+
+    local owner_uid mode
+    owner_uid="$(stat -c '%u' "$current")"
+    mode="$(stat -c '%a' "$current")"
+
+    if [[ "$owner_uid" != "0" ]]; then
+      echo "[FOUT] Beveiligingscontrole mislukt: '${current}' is geen eigendom van root (uid=${owner_uid})." >&2
+      return 1
+    fi
+    if (( (8#${mode} & 8#6022) != 0 )); then
+      echo "[FOUT] Beveiligingscontrole mislukt: '${current}' heeft onveilige rechten (${mode})." >&2
+      return 1
+    fi
+
+    if [[ "$idx" -lt "$last_idx" ]]; then
+      if [[ ! -d "$current" ]]; then
+        echo "[FOUT] Beveiligingscontrole mislukt: '${current}' is geen map." >&2
+        return 1
+      fi
+    else
+      if [[ "$expected_type" == "file" ]]; then
+        if [[ ! -f "$current" || ! -x "$current" ]]; then
+          echo "[FOUT] Beveiligingscontrole mislukt: '${current}' is geen uitvoerbaar regulier bestand." >&2
+          return 1
+        fi
+      elif [[ "$expected_type" == "dir" ]]; then
+        if [[ ! -d "$current" ]]; then
+          echo "[FOUT] Beveiligingscontrole mislukt: '${current}' is geen map." >&2
+          return 1
+        fi
+      fi
+    fi
+  done
+}
+
+verify_trusted_root_path "$0" "file"
+verify_trusted_root_path "$TRUSTED_UPDATE_SCRIPT" "file"
+
+exec env -i \
+  PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  TERM="${TERM:-xterm-256color}" \
+  "$TRUSTED_UPDATE_SCRIPT" "$@"

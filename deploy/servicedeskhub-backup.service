@@ -1,0 +1,23 @@
+[Unit]
+Description=Dagelijkse SQLite-back-up voor Servicedesk Hub Lite
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=servicedesk
+Group=servicedesk
+EnvironmentFile=/etc/servicedeskhub/env
+ExecStart=/usr/local/lib/servicedeskhub/backup.sh
+
+# Beveiligingsbeperkingen
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/servicedeskhub /etc/servicedeskhub /usr/local/lib/servicedeskhub
+ReadWritePaths=/var/lib/servicedeskhub /var/backups/servicedeskhub /run/servicedeskhub/backup.lock
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true

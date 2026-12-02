@@ -1,0 +1,10 @@
+[Unit]
+Description=Dagelijkse automatische back-up van Servicedesk Hub Lite om 03:00 uur
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+Unit=servicedeskhub-backup.service
+
+[Install]
+WantedBy=timers.target
