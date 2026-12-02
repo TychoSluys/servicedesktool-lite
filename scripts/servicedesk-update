@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Veilig startcommando voor /usr/local/sbin/servicedesk-update
+# Verifieert eigendom en schrijfrechten voordat scripts/update.sh wordt gestart.
+
+APP_DIR="${APP_DIR:-/opt/servicedeskhub}"
+UPDATE_SCRIPT="${APP_DIR}/scripts/update.sh"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "[FOUT] Voer dit commando uit als root (bijv. sudo servicedesk-update)." >&2
+  exit 1
+fi
+
+if [[ ! -f "$UPDATE_SCRIPT" ]]; then
+  echo "[FOUT] Updatescript niet gevonden op ${UPDATE_SCRIPT}." >&2
+  exit 1
+fi
+
+# Controleer dat het updatescript eigendom is van root en niet schrijfbaar voor anderen
+OWNER_UID="$(stat -c '%u' "$UPDATE_SCRIPT")"
+PERMS="$(stat -c '%a' "$UPDATE_SCRIPT")"
+if [[ "$OWNER_UID" != "0" ]]; then
+  echo "[FOUT] Beveiligingscontrole mislukt: ${UPDATE_SCRIPT} is geen eigendom van root." >&2
+  exit 1
+fi
+if [[ "${PERMS: -1}" =~ [2367] || "${PERMS: -2:1}" =~ [2367] ]]; then
+  echo "[FOUT] Beveiligingscontrole mislukt: ${UPDATE_SCRIPT} heeft onveilige schrijfrechten (${PERMS})." >&2
+  exit 1
+fi
+
+exec "$UPDATE_SCRIPT" "$@"
